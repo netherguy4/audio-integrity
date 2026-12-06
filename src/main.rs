@@ -32,6 +32,7 @@ use walkdir::WalkDir;
 
 const VALIDATOR_VERSION: &str = "flac-reference-v1|ffmpeg-errors-v1|lossprint1.1-model1.0";
 const COOKIE_NAME: &str = "audio_integrity_session";
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Clone)]
 struct AppState {
@@ -645,14 +646,23 @@ fn run_scan(state: AppState, mode: String) {
     let queue = Arc::new(Mutex::new(VecDeque::from(files.clone())));
     let disk_reader = Arc::new(Mutex::new(()));
     let worker_error = Arc::new(Mutex::new(None));
+    let workers_done = AtomicBool::new(false);
     std::thread::scope(|scope| {
+        // Progress goes out on a fixed tick instead of twice per file, so cached files cost no clones or JSON.
+        scope.spawn(|| {
+            while !workers_done.load(Ordering::Relaxed) {
+                std::thread::sleep(PROGRESS_INTERVAL);
+                publish_status(&state);
+            }
+        });
+        let mut workers = Vec::new();
         for _ in 0..worker_count {
             let state = state.clone();
             let queue = Arc::clone(&queue);
             let disk_reader = Arc::clone(&disk_reader);
             let worker_error = Arc::clone(&worker_error);
             let mode = mode.clone();
-            scope.spawn(move || {
+            workers.push(scope.spawn(move || {
                 let worker_connection = match open_db(&state.db_path) {
                     Ok(connection) => connection,
                     Err(err) => {
@@ -676,7 +686,12 @@ fn run_scan(state: AppState, mode: String) {
                         &disk_reader,
                     );
                 }
-            });
+            }));
+        }
+        let panics: Vec<_> = workers.into_iter().filter_map(|w| w.join().err()).collect();
+        workers_done.store(true, Ordering::Relaxed);
+        if let Some(panic) = panics.into_iter().next() {
+            std::panic::resume_unwind(panic);
         }
     });
 
@@ -739,7 +754,6 @@ fn process_scan_file(
         scan.current_path = Some(relative.clone());
         scan.current_validator = Some(validator_for(path).into());
     }
-    publish_status(state);
     match verify_one_with_connection(connection, path, "library", force, Some(disk_reader)) {
         Ok((result, cached)) => {
             let mut scan = state.scan.lock().unwrap();
@@ -790,7 +804,6 @@ fn process_scan_file(
             push_log(&mut scan, "warning", format!("{relative}: {err}"));
         }
     }
-    publish_status(state);
 }
 
 fn discover_files(root: &Path, cancel: &AtomicBool) -> Result<Vec<(PathBuf, u64)>, String> {
@@ -844,9 +857,11 @@ fn verify_one_with_connection(
     let path_text = path.to_string_lossy();
     if !force {
         let cached = connection
-            .query_row(
+            .prepare_cached(
                 "SELECT verdict, validator, message, duration_ms, authenticity, authenticity_message, source FROM file_results
                  WHERE path = ?1 AND size = ?2 AND mtime_ns = ?3 AND validator_version = ?4",
+            )
+            .and_then(|mut statement| statement.query_row(
                 params![path_text.as_ref(), size as i64, mtime_ns, VALIDATOR_VERSION],
                 |row| {
                     Ok((Validation {
@@ -858,7 +873,7 @@ fn verify_one_with_connection(
                         authenticity_message: row.get(5)?,
                     }, row.get::<_, String>(6)?))
                 },
-            )
+            ))
             .optional()
             .map_err(|err| err.to_string())?;
         if let Some((cached, cached_source)) = cached {
@@ -1323,6 +1338,8 @@ fn init_db(path: &Path) -> rusqlite::Result<()> {
 fn open_db(path: &Path) -> rusqlite::Result<Connection> {
     let connection = Connection::open(path)?;
     connection.busy_timeout(Duration::from_secs(30))?;
+    // WAL stays consistent with NORMAL; it skips an fsync per result row.
+    connection.pragma_update(None, "synchronous", "NORMAL")?;
     Ok(connection)
 }
 
